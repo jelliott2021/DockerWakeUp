@@ -82,6 +82,61 @@ describe("startTcpProxy", () => {
     await closeServer(echo);
   });
 
+  it("does not settle readiness twice after a later listener error", async () => {
+    const listenPort = await getFreePort();
+    const proxy = await startProxy({
+      route: "mc",
+      target: "127.0.0.1:1",
+      listenPort,
+    });
+
+    proxy.server.emit("error", new Error("late listener error"));
+    await expect(proxy.ready).resolves.toBe(true);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining("TCP proxy for mc failed on port"),
+    );
+  });
+
+  it("keeps a route active until every connected client has closed", async () => {
+    const backendPort = await getFreePort();
+    const echo = await startEcho(backendPort);
+    const listenPort = await getFreePort();
+    await startProxy({ route: "mc", target: `127.0.0.1:${backendPort}`, listenPort });
+
+    const first = await connect(listenPort);
+    const second = await connect(listenPort);
+    expect(await roundTrip(first, "one")).toBe("one");
+    expect(await roundTrip(second, "two")).toBe("two");
+
+    first.destroy();
+    await closed(first);
+    expect(getLastAccess("mc")).not.toBeNull();
+    second.destroy();
+    await closed(second);
+    await closeServer(echo);
+  });
+
+  it("uses an updated service for new client connections", async () => {
+    const firstBackend = await getFreePort();
+    const secondBackend = await getFreePort();
+    const firstEcho = await startEcho(firstBackend);
+    const secondEcho = await startEcho(secondBackend);
+    const listenPort = await getFreePort();
+    const proxy = await startProxy({
+      route: "old",
+      target: `127.0.0.1:${firstBackend}`,
+      listenPort,
+    });
+
+    proxy.update({ route: "new", target: `127.0.0.1:${secondBackend}`, listenPort });
+    const client = await connect(listenPort);
+    expect(await roundTrip(client, "updated")).toBe("updated");
+    expect(getLastAccess("new")).not.toBeNull();
+    client.destroy();
+    await closeServer(firstEcho);
+    await closeServer(secondEcho);
+  });
+
   it("wakes the service and holds the client until the backend port opens", async () => {
     const backendPort = await getFreePort();
     const listenPort = await getFreePort();
@@ -173,5 +228,13 @@ describe("startTcpProxy", () => {
       expect.stringMatching(/^TCP proxy for mc failed on port \d+: .*EADDRINUSE/),
     );
     await closeServer(blocker);
+  });
+
+  it("logs when listen throws synchronously", async () => {
+    handle = startTcpProxy({ route: "mc", target: "127.0.0.1:1", listenPort: -1 });
+    await expect(handle.ready).resolves.toBe(false);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringMatching(/^TCP proxy for mc failed on port -1: /),
+    );
   });
 });

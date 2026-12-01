@@ -1,10 +1,12 @@
 import fs from "fs";
 import type http from "http";
 import net from "net";
+import { EventEmitter } from "events";
 import request from "supertest";
 import * as idleShutdown from "../src/idleShutdown";
 import * as tcpProxy from "../src/tcpProxy";
 import * as updateChecker from "../src/updateChecker";
+import type { Config } from "../src/config";
 import { assertShellAvailable, listenAddress, startServer, type RunningProxy } from "../src/server";
 import { getFreePort, makeTempDir, mockConsole, useTempStateDir, waitUntil } from "./helpers";
 
@@ -95,10 +97,112 @@ describe("startServer", () => {
     const proxyPort = await getFreePort();
     running = startServer({ proxyPort, updateCheck: false, services: [] });
     await waitUntil(() => running!.server.listening);
+    expect(await running.reloadConfig()).toBe(false);
     expect(console.log).toHaveBeenCalledWith(`Wake proxy listening on 0.0.0.0:${proxyPort}`);
     expect(startUpdate).not.toHaveBeenCalled();
     expect(console.log).toHaveBeenCalledWith(
       "Idle shutdown disabled (no idleThreshold in config.json)",
+    );
+  });
+
+  it("logs when the initial HTTP listener cannot bind", async () => {
+    const port = await getFreePort();
+    const blocker = net.createServer();
+    await new Promise<void>((resolve) => blocker.listen(port, "127.0.0.1", resolve));
+    running = startServer({ proxyPort: port, bindHost: "127.0.0.1", services: [] });
+
+    await waitUntil(() => console.error.mock.calls.length > 0);
+    expect(console.error).toHaveBeenCalledWith(
+      `HTTP proxy listener failed on 127.0.0.1:${port}:`,
+      expect.objectContaining({ code: "EADDRINUSE" }),
+    );
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+  });
+
+  it("updates retained TCP services and restarts changed background checkers", async () => {
+    configDir = makeTempDir("wake-proxy-config-");
+    const configPath = `${configDir}/config.json`;
+    const proxyPort = await getFreePort();
+    const listenPort = await getFreePort();
+    const idleTimer = setInterval(() => {}, 1e9);
+    const updateTimer = setInterval(() => {}, 1e9);
+    const startIdle = jest
+      .spyOn(idleShutdown, "startIdleShutdownChecker")
+      .mockReturnValueOnce(null)
+      .mockReturnValue(idleTimer);
+    const startUpdate = jest
+      .spyOn(updateChecker, "startUpdateChecker")
+      .mockReturnValue(updateTimer);
+    const initialConfig = {
+      proxyPort,
+      bindHost: "127.0.0.1",
+      updateCheck: false,
+      domain: "old.example.test",
+      services: [{ route: "mc", target: "127.0.0.1:1", type: "tcp", listenPort }],
+    } satisfies Config;
+    fs.writeFileSync(configPath, JSON.stringify(initialConfig));
+    running = startServer(initialConfig, configPath);
+    await waitUntil(() => running!.tcpProxies[0]?.server.listening);
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...initialConfig,
+        idleThreshold: 3600,
+        updateCheck: true,
+        domain: undefined,
+        services: [{ route: "mc", target: "127.0.0.1:2", type: "tcp", listenPort }],
+      }),
+    );
+    expect(await running.reloadConfig()).toBe(true);
+    expect(running.services.mc.target).toBe("127.0.0.1:2");
+    expect(initialConfig).not.toHaveProperty("domain");
+    expect(startIdle).toHaveBeenLastCalledWith(running.services, 3600);
+    expect(startUpdate).toHaveBeenCalledTimes(1);
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...initialConfig,
+        idleThreshold: 7200,
+        updateCheck: false,
+        services: [{ route: "mc", target: "127.0.0.1:3", type: "tcp", listenPort }],
+      }),
+    );
+    expect(await running.reloadConfig()).toBe(true);
+    expect(running.tcpProxies).toHaveLength(1);
+    expect(startIdle).toHaveBeenLastCalledWith(running.services, 7200);
+    expect(startUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects reloads that assign one TCP port to multiple services", async () => {
+    configDir = makeTempDir("wake-proxy-config-");
+    const configPath = `${configDir}/config.json`;
+    const proxyPort = await getFreePort();
+    const listenPort = await getFreePort();
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ proxyPort, bindHost: "127.0.0.1", services: [] }),
+    );
+    running = startServer({ proxyPort, bindHost: "127.0.0.1", services: [] }, configPath);
+    await waitUntil(() => running!.server.listening);
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        proxyPort,
+        bindHost: "127.0.0.1",
+        services: [
+          { route: "mc", target: "127.0.0.1:1", type: "tcp", listenPort },
+          { route: "other", target: "127.0.0.1:2", type: "tcp", listenPort },
+        ],
+      }),
+    );
+    const reloads = await Promise.all([running.reloadConfig(), running.reloadConfig()]);
+    expect(reloads).toEqual([false, false]);
+    expect(running.services).toEqual({});
+    expect(console.error).toHaveBeenCalledWith(
+      `Config reload failed: multiple TCP services use listenPort ${listenPort}`,
     );
   });
 
@@ -196,6 +300,7 @@ describe("startServer", () => {
     const configPath = `${configDir}/config.json`;
     const proxyPort = await getFreePort();
     const blockedPort = await getFreePort();
+    const stagedTcpPort = await getFreePort();
     const blocker = net.createServer();
     await new Promise<void>((resolve) => blocker.listen(blockedPort, "127.0.0.1", resolve));
     const config = {
@@ -211,7 +316,19 @@ describe("startServer", () => {
 
     fs.writeFileSync(
       configPath,
-      JSON.stringify({ ...config, proxyPort: blockedPort, services: [] }),
+      JSON.stringify({
+        ...config,
+        proxyPort: blockedPort,
+        services: [
+          { route: "fresh", target: "http://127.0.0.1:1" },
+          {
+            route: "mc",
+            target: "127.0.0.1:1",
+            type: "tcp",
+            listenPort: stagedTcpPort,
+          },
+        ],
+      }),
     );
     expect(await running.reloadConfig()).toBe(false);
     expect(running.server).toBe(previousHttpServer);
@@ -265,6 +382,139 @@ describe("startServer", () => {
     await waitUntil(() => proxy.server.listening);
     await proxy.close();
     expect(proxy.server.listening).toBe(false);
+    await expect(proxy.reloadConfig()).resolves.toBe(false);
     await expect(proxy.close()).rejects.toThrow(/not running/);
+  });
+
+  it("waits for a config reload before closing", async () => {
+    configDir = makeTempDir("wake-proxy-config-");
+    const configPath = `${configDir}/config.json`;
+    const proxyPort = await getFreePort();
+    const config = {
+      proxyPort,
+      bindHost: "127.0.0.1",
+      updateCheck: false,
+      services: [],
+    };
+    fs.writeFileSync(configPath, JSON.stringify(config));
+    running = startServer(config, configPath);
+    await waitUntil(() => running!.server.listening);
+
+    const reload = running.reloadConfig();
+    await running.close();
+    await expect(reload).resolves.toBe(true);
+    running = undefined;
+  });
+
+  it("waits for an in-progress listener close and reports its failure", async () => {
+    configDir = makeTempDir("wake-proxy-config-");
+    const configPath = `${configDir}/config.json`;
+    const proxyPort = await getFreePort();
+    const nextProxyPort = await getFreePort();
+    const initialConfig = {
+      proxyPort,
+      bindHost: "127.0.0.1",
+      updateCheck: false,
+      services: [],
+    };
+    fs.writeFileSync(configPath, JSON.stringify(initialConfig));
+    running = startServer(initialConfig, configPath);
+    await waitUntil(() => running!.server.listening);
+    const previousServer = running.server;
+    const originalClose = previousServer.close.bind(previousServer);
+    let finishClose!: () => void;
+    jest.spyOn(previousServer, "close").mockImplementation((callback) => {
+      finishClose = () => {
+        originalClose((error) => callback?.(new Error(error?.message ?? "forced close failure")));
+      };
+      return previousServer;
+    });
+
+    fs.writeFileSync(configPath, JSON.stringify({ ...initialConfig, proxyPort: nextProxyPort }));
+    await expect(running.reloadConfig()).resolves.toBe(true);
+    const shutdown = running.close();
+    await waitUntil(() => finishClose !== undefined);
+    finishClose();
+    await expect(shutdown).rejects.toThrow("forced close failure");
+    running = undefined;
+    expect(console.error).toHaveBeenCalledWith(
+      "Failed to close previous HTTP listener:",
+      expect.any(Error),
+    );
+  });
+
+  it("handles config watcher events, errors, and reload failures", async () => {
+    configDir = makeTempDir("wake-proxy-config-");
+    const configPath = `${configDir}/config.json`;
+    const proxyPort = await getFreePort();
+    const watcher = Object.assign(new EventEmitter(), {
+      close: jest.fn(),
+      ref: jest.fn(),
+      unref: jest.fn(),
+    }) as fs.FSWatcher;
+    let onChange: fs.WatchListener<string> | undefined;
+    jest.spyOn(fs, "watch").mockImplementation((_path, listener) => {
+      if (typeof listener === "function") onChange = listener;
+      return watcher;
+    });
+    const initialConfig = {
+      proxyPort,
+      bindHost: "127.0.0.1",
+      updateCheck: false,
+      services: [],
+    };
+    fs.writeFileSync(configPath, JSON.stringify(initialConfig));
+    running = startServer(initialConfig, configPath);
+    await waitUntil(() => running!.server.listening);
+
+    onChange!("change", "another.json");
+    watcher.emit("error", new Error("watch failed"));
+    expect(console.error).toHaveBeenCalledWith(
+      `Config file watcher failed for ${configPath}:`,
+      expect.any(Error),
+    );
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...initialConfig,
+        services: [
+          {
+            route: "mc",
+            target: "127.0.0.1:1",
+            type: "tcp",
+            listenPort: await getFreePort(),
+          },
+        ],
+      }),
+    );
+    jest.spyOn(tcpProxy, "startTcpProxy").mockImplementation(() => {
+      throw new Error("forced proxy creation failure");
+    });
+    onChange!("change", "config.json");
+    onChange!("change", "config.json");
+    await waitUntil(() =>
+      console.error.mock.calls.some(
+        ([message]) => message === "Config reload failed; keeping current config:",
+      ),
+    );
+    expect(running.services).toEqual({});
+  });
+
+  it("logs when the config watcher cannot be created", async () => {
+    const configPath = `${makeTempDir("wake-proxy-config-")}/config.json`;
+    const proxyPort = await getFreePort();
+    jest.spyOn(fs, "watch").mockImplementation(() => {
+      throw new Error("watch unavailable");
+    });
+    running = startServer(
+      { proxyPort, bindHost: "127.0.0.1", updateCheck: false, services: [] },
+      configPath,
+    );
+    await waitUntil(() => running!.server.listening);
+    expect(console.error).toHaveBeenCalledWith(
+      `Cannot watch config file ${configPath}:`,
+      expect.any(Error),
+    );
   });
 });
